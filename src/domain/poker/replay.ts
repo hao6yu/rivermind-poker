@@ -28,6 +28,37 @@ function stacksBefore(record: ActionRecord): { hero: number; villain: number } {
       };
 }
 
+function chipsAtStart(game: GameState, firstRecord: ActionRecord | undefined): {
+  hero: number;
+  villain: number;
+  pot: number;
+} {
+  if (firstRecord) {
+    return { ...stacksBefore(firstRecord), pot: firstRecord.decisionContext.potBefore };
+  }
+
+  const { hero, villain } = game.players;
+  const { outcome } = game;
+  if (!outcome?.showdown) {
+    return { hero: hero.stack, villain: villain.stack, pot: outcome?.potWon ?? game.pot };
+  }
+
+  // A blind all-in can run out the board without recording an action.
+  // Reverse the payout and any unmatched blind to recover the post-blind chip counts.
+  const stacks = { hero: 0, villain: 0 };
+  const halfPot = Math.floor(outcome.potWon / 2);
+  for (const player of [hero, villain]) {
+    if (player.allIn) continue;
+    let payout = 0;
+    if (outcome.winner === player.id) payout = outcome.potWon;
+    if (outcome.winner === 'tie') payout = player.id === game.button ? outcome.potWon - halfPot : halfPot;
+    const blind = player.id === game.button ? game.smallBlind : game.bigBlind;
+    const refund = Math.max(0, Math.round(blind)) - player.totalCommitted;
+    stacks[player.id] = player.stack - payout - refund;
+  }
+  return { ...stacks, pot: hero.stack + villain.stack - stacks.hero - stacks.villain };
+}
+
 function sameBoard(left: readonly Card[], right: readonly Card[]): boolean {
   return left.length === right.length
     && left.every((card, index) => {
@@ -45,11 +76,8 @@ function streetForBoard(board: readonly Card[]): Street {
 
 export function buildReplaySteps(game: GameState): ReplayStep[] {
   const firstRecord = game.history[0];
-  const firstStacks = firstRecord
-    ? stacksBefore(firstRecord)
-    : { hero: game.players.hero.stack, villain: game.players.villain.stack };
+  const firstChips = chipsAtStart(game, firstRecord);
   const firstBoard = firstRecord?.decisionContext.board ?? [];
-  const initialPot = firstRecord?.decisionContext.potBefore ?? game.outcome?.potWon ?? game.pot;
   const steps: ReplayStep[] = [{
     sequence: 0,
     kind: 'start',
@@ -59,41 +87,45 @@ export function buildReplaySteps(game: GameState): ReplayStep[] {
     amount: 0,
     currentBetBefore: firstRecord?.decisionContext.currentBet ?? 0,
     board: [...firstBoard],
-    pot: initialPot,
-    heroStack: firstStacks.hero,
-    villainStack: firstStacks.villain,
+    pot: firstChips.pot,
+    heroStack: firstChips.hero,
+    villainStack: firstChips.villain,
     heroDecisionSequence: null,
     revealVillain: false,
   }];
 
   let previousBoard = [...firstBoard];
-  let currentPot = initialPot;
-  let currentHeroStack = firstStacks.hero;
-  let currentVillainStack = firstStacks.villain;
+  let currentPot = firstChips.pot;
+  let currentHeroStack = firstChips.hero;
+  let currentVillainStack = firstChips.villain;
   let heroDecisionSequence = 0;
+
+  function addDeal(street: Street, board: Card[]): void {
+    steps.push({
+      sequence: steps.length,
+      kind: 'deal',
+      street,
+      actor: null,
+      action: null,
+      amount: 0,
+      currentBetBefore: 0,
+      board,
+      pot: currentPot,
+      heroStack: currentHeroStack,
+      villainStack: currentVillainStack,
+      heroDecisionSequence: null,
+      revealVillain: false,
+    });
+  }
 
   for (const record of game.history) {
     const before = stacksBefore(record);
     if (!sameBoard(previousBoard, record.decisionContext.board)) {
-      previousBoard = [...record.decisionContext.board];
+      previousBoard = record.decisionContext.board;
       currentPot = record.decisionContext.potBefore;
       currentHeroStack = before.hero;
       currentVillainStack = before.villain;
-      steps.push({
-        sequence: steps.length,
-        kind: 'deal',
-        street: record.street,
-        actor: null,
-        action: null,
-        amount: 0,
-        currentBetBefore: 0,
-        board: [...previousBoard],
-        pot: currentPot,
-        heroStack: currentHeroStack,
-        villainStack: currentVillainStack,
-        heroDecisionSequence: null,
-        revealVillain: false,
-      });
+      addDeal(record.street, [...previousBoard]);
     }
 
     const chipsPaid = Math.max(0, record.potAfter - record.decisionContext.potBefore);
@@ -118,23 +150,10 @@ export function buildReplaySteps(game: GameState): ReplayStep[] {
     });
   }
 
-  if (!sameBoard(previousBoard, game.board)) {
-    previousBoard = [...game.board];
-    steps.push({
-      sequence: steps.length,
-      kind: 'deal',
-      street: streetForBoard(previousBoard),
-      actor: null,
-      action: null,
-      amount: 0,
-      currentBetBefore: 0,
-      board: [...previousBoard],
-      pot: game.outcome?.potWon ?? currentPot,
-      heroStack: currentHeroStack,
-      villainStack: currentVillainStack,
-      heroDecisionSequence: null,
-      revealVillain: false,
-    });
+  // The engine can deal multiple streets after the last recorded action.
+  for (let cardCount = Math.max(3, previousBoard.length + 1); cardCount <= game.board.length; cardCount += 1) {
+    const board = game.board.slice(0, cardCount);
+    addDeal(streetForBoard(board), board);
   }
 
   if (game.outcome) {
